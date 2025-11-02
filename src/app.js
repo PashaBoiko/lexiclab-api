@@ -8,6 +8,7 @@ import quizRoutes from './routes/quiz.js';
 import configRoutes from './routes/config.js';
 import profileRoutes from './routes/profile.js';
 import statisticRoutes from './routes/statistic.js';
+import bedrockRoutes from './routes/bedrock.js';
 
 const app = express();
 
@@ -16,7 +17,7 @@ mongoose.once('open', () => {
 });
 
 app.get('/', (req, res) => {
-  res.send("LexicLab API is running");
+  res.send(`LexicLab API is running ${process.env.PORT} ${process.env.ADMIN_EMAIL}`);
 });
 
 app.use((req, res, next) => {
@@ -42,5 +43,6 @@ app.use(quizRoutes);
 app.use(configRoutes);
 app.use(profileRoutes);
 app.use(statisticRoutes);
+app.use(bedrockRoutes);
 
 export default app;
