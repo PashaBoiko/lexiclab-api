@@ -2,128 +2,108 @@ import express from 'express';
 import User from '../models/user.js';
 import auth from '../middleware/auth.js';
 import { userFormatter, failedDefaultResponse, successDefaultResponse, randomHash } from '../helpers/index.js';
-import  EmailService from '../services/email/index.js';
-import jwt from 'jsonwebtoken';
+import CognitoManager from '../services/cognito/index.js';
 
 const router = new express.Router();
 
 router.post('/auth', async (req, res) => {
-  const user = new User({
-    ...req.body,
-  });
+  try {
+    const { code } = req.body;
+    if (!code) throw new Error("Authorization code is required");
 
-  try{
-    await user.validate();
-
-    const isEmailExists = await User.findOne({ email: req.body.email });
-
-    if (isEmailExists) throw new Error("This email has already exists");
-
-    //Creating the activation token
-    user.activationToken = randomHash(32);
-
-    if (process.env.RESTRICTED_AUTH) {
-      await user.save();
-
-      await EmailService.send(process.env.ADMIN_EMAIL, {
-        subject: "Activation user",
-        html: `The user name ${user.name}. The user email ${user.email}. Activate account <a href='${process.env.BASE_PATH}/auth/activate/${user.activationToken}'>Activate</a>`,
-      });
-
-      res.status(200).send({
-        message: "You requested access to application. You will get notification when the admit approve it."
-      });
-      return;
+    const tokenResponse = await CognitoManager.exchangeCodeForToken(code);
+    if (!tokenResponse.access_token) {
+      throw new Error("No access token received from Cognito");
     }
 
-    user.activated = true;
+    // Get user info from Cognito
+    const userInfo = await CognitoManager.getUserInfo(tokenResponse.access_token);
+    if (userInfo.error) {
+      throw new Error("Failed to get user info from Cognito");
+    }
 
-    await user.save();
+    // Check if user exists by email
+    let user = await User.findOne({ email: userInfo.email });
 
+    // Calculate token expiration time
+    const expiresAt = new Date(Date.now() + (tokenResponse.expires_in * 1000));
+
+    if (!user) {
+      // Create new user with Cognito data
+      user = new User({
+        name: userInfo.name || userInfo.username || userInfo.email.split('@')[0],
+        email: userInfo.email,
+        authProvider: 'google', // Gmail/Google authentication
+        oauthId: userInfo.sub || userInfo.username, // Store OAuth provider's user ID
+        oauthTokens: {
+          accessToken: tokenResponse.access_token,
+          refreshToken: tokenResponse.refresh_token,
+          idToken: tokenResponse.id_token,
+          expiresAt: expiresAt,
+        },
+        activated: true, // Auto-activate OAuth users
+        nativeLanguage: "ua",
+        foreignLanguage: "en",
+      });
+
+      await user.save();
+    } else {
+      // Update existing user's OAuth tokens
+      user.oauthTokens = {
+        accessToken: tokenResponse.access_token,
+        refreshToken: tokenResponse.refresh_token,
+        idToken: tokenResponse.id_token,
+        expiresAt: expiresAt,
+      };
+
+      // Update OAuth ID if not set
+      if (!user.oauthId && userInfo.sub) {
+        user.oauthId = userInfo.sub || userInfo.username;
+      }
+      await user.save();
+    }
+
+    // Generate auth token
     const token = await user.generateAuthToken();
-    res.status(201).send({
+
+    res.status(200).send({
       user: userFormatter(user),
-      token
+      token,
+      expires_in: expiresAt
     });
   } catch (err) {
     res.status(400).send(failedDefaultResponse(err));
   }
 });
 
-router.get('/auth/activate/:token', async (req, res) => {
-  try {
-    const { token } = req.params;
-    const user = await User.findOne({ activationToken: token });
-
-    if (!user) throw new Error("The user was not found");
-
-    user.activated = true;
-    user.activationToken = "";
-
-    await user.save();
-
-    res.send('The access was allowed');
-  } catch (err) {
-    res.status(400).send(failedDefaultResponse(err));
-  }
-});
-
-router.post('/auth/change-password', auth, async (req, res) => {
+router.post('/auth/refresh-oauth', auth, async (req, res) => {
   try {
     const user = req.user;
 
-    if (!req.body.password || !req.body.repeatPassword) {
-      throw Error('Property password or repeatPassword is missed');
+    // Check if token needs refresh
+    if (!user.isOAuthTokenExpired()) {
+      // Token is still valid, return existing token
+      return res.status(200).send({
+        message: 'Token is still valid',
+        cognitoTokens: {
+          accessToken: user.oauthTokens.accessToken,
+          idToken: user.oauthTokens.idToken,
+          expiresAt: user.oauthTokens.expiresAt
+        }
+      });
     }
 
-    if (req.body.password !== req.body.repeatPassword) {
-      throw Error("Property passwords aren't matched");
-    }
+    // Refresh the token
+    const refreshedTokens = await user.refreshOAuthToken();
 
-    user.password = req.body.password;
-
-    req.user.tokens = req.user.tokens.filter((token) => {
-      return token.token === req.token;
-    });
-
-    await user.save();
-
-    res.status(201).send({
-      user: userFormatter(user),
-      token: req.token
+    res.status(200).send({
+      message: 'Token refreshed successfully',
+      cognitoTokens: refreshedTokens
     });
   } catch (err) {
     res.status(400).send(failedDefaultResponse(err));
   }
 });
-
-router.post('/auth/reset-password', async (req, res) => {
-  try {
-    const user = await User.findOne({ email: req.body.email });
-
-    if (!user) throw new Error("The user was not found");
-
-    const newPassword = Math.random().toString(36).slice(-8);
-
-    user.password = newPassword;
-
-    await EmailService.send(user.email, {
-      subject: "Reset the password",
-      html: `The password was changed. The new password is <b>${newPassword}</b>`,
-    });
-
-    user.tokens = [];
-
-    await user.save();
-
-    res.status(201).send({
-      message: "The password was sent to email",
-    });
-
-  } catch(err) {
-    res.status(400).send(failedDefaultResponse(err));
-  }
-})
 
 router.post('/auth/login', async (req, res) => {
   try {
@@ -148,12 +128,71 @@ router.post('/auth/login', async (req, res) => {
 
 router.post('/auth/logout', auth, async (req, res) => {
   try {
-    req.user.tokens = req.user.tokens.filter((token) => {
-      return token.token !== req.token;
-    });
+    // Clear auth token
+    req.user.token = undefined;
+
+    // Clear OAuth tokens on logout
+    if (req.user.oauthTokens) {
+      req.user.oauthTokens = {
+        accessToken: undefined,
+        refreshToken: undefined,
+        idToken: undefined,
+        expiresAt: undefined,
+      };
+    }
 
     await req.user.save();
     res.send(successDefaultResponse());
+  } catch (err) {
+    res.status(500).send(failedDefaultResponse(err));
+  }
+});
+
+router.post('/auth/validate', auth, async (req, res) => {
+  try {
+    const user = req.user;
+
+    // For Google OAuth users: check if OAuth token is expired or needs refresh
+    if (user.isOAuthTokenExpired()) {
+      try {
+        // Attempt to refresh the OAuth token
+        await user.refreshOAuthToken();
+        // Token refreshed successfully
+        return res.status(200).send({
+          valid: true,
+          message: 'Token validated and refreshed',
+          user: userFormatter(user),
+          tokenRefreshed: true
+        });
+      } catch (refreshError) {
+        // Refresh failed - user needs to log in again
+        return res.status(401).send({
+          valid: false,
+          message: 'Token refresh failed. Please log in again.',
+          requiresLogin: true
+        });
+      }
+    }
+
+    // Token is still valid
+    res.status(200).send({
+      token: req.header('Authorization').trim().replace('Bearer ', ''),
+      user: userFormatter(user),
+    });
+  } catch (err) {
+    res.status(401).send({
+      valid: false,
+      message: 'Invalid token. Please log in again.',
+      requiresLogin: true
+    });
+  }
+});
+
+router.get('/user/me', auth, async (req, res) => {
+  try {
+    res.status(200).send({
+      user: userFormatter(req.user)
+    });
   } catch (err) {
     res.status(500).send(failedDefaultResponse(err));
   }
